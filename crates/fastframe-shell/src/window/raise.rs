@@ -6,7 +6,9 @@
 //! new one, which lands on the current workspace instead of taking the user
 //! to the window where it was. niri and Hyprland can focus a window on
 //! request through their command line tools, which switches to its
-//! workspace, so nothing is closed or recreated (ZapFast #474).
+//! workspace, so nothing is closed or recreated (ZapFast #474). KWin can too,
+//! through a script loaded over D-Bus; a window recreated there was placed
+//! anew, in the middle of the screen, instead of where the user left it.
 //!
 //! Hyprland's `hyprctl dispatch` syntax changed to Lua in 0.56, so both
 //! forms are sent, the Lua one first. Only a reply of `ok` counts: 0.56 exits
@@ -19,7 +21,10 @@
 /// find the window by process id, then `niri msg action focus-window --id`.
 /// Under Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` set) it runs
 /// `hyprctl clients -j`, then `hyprctl dispatch` in the Lua syntax of 0.56
-/// and later, or in the older one if that is refused. It waits for them,
+/// and later, or in the older one if that is refused. Under KDE Plasma
+/// (`KDE` in `XDG_CURRENT_DESKTOP`) it writes a KWin script to the private
+/// runtime directory and loads, runs and unloads it with `dbus-send`; the
+/// script unminimizes the process's window and activates it. It waits for them,
 /// which takes a few milliseconds. `false` on any other compositor or
 /// platform, or when the tool is missing (a Flatpak sandbox) or fails, so
 /// the app falls back to what it did before: on Wayland, closing the window
@@ -32,6 +37,8 @@ pub fn raise_on_compositor() -> bool {
             linux::focus_on_niri(pid)
         } else if is_set(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")) {
             linux::focus_on_hyprland(pid)
+        } else if is_kde(std::env::var_os("XDG_CURRENT_DESKTOP")) {
+            linux::focus_on_kwin(pid)
         } else {
             false
         }
@@ -47,6 +54,41 @@ pub fn raise_on_compositor() -> bool {
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn is_set(value: Option<std::ffi::OsString>) -> bool {
     value.is_some_and(|value| !value.is_empty())
+}
+
+/// Whether `XDG_CURRENT_DESKTOP`, a colon-separated list, names KDE.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn is_kde(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| value.to_string_lossy().split(':').any(|name| name == "KDE"))
+}
+
+/// A KWin script that unminimizes and activates the normal windows of
+/// process `pid`. KWin 6 names them `windowList`/`activeWindow`, KWin 5
+/// `clientList`/`activeClient`.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn kwin_script(pid: u32) -> String {
+    format!(
+        "const windows = workspace.windowList ? workspace.windowList() : workspace.clientList();
+for (const w of windows) {{
+    if (w.pid === {pid} && w.normalWindow) {{
+        w.minimized = false;
+        if (workspace.windowList) {{ workspace.activeWindow = w; }} else {{ workspace.activeClient = w; }}
+    }}
+}}
+"
+    )
+}
+
+/// The script id in `dbus-send --print-reply`'s answer to `loadScript`,
+/// `-1` (a script of that name already loaded) refused.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn kwin_script_id(reply: &[u8]) -> Option<u32> {
+    String::from_utf8_lossy(reply)
+        .split_whitespace()
+        .skip_while(|word| *word != "int32")
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -75,6 +117,64 @@ mod linux {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    pub(super) fn focus_on_kwin(pid: u32) -> bool {
+        // Only the runtime directory: it is the user's alone, and KWin reads
+        // the script by path.
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())
+        else {
+            return false;
+        };
+        let name = format!("fastframe-raise-{pid}");
+        let path = std::path::Path::new(&runtime).join(format!("{name}.js"));
+        if std::fs::write(&path, super::kwin_script(pid)).is_err() {
+            return false;
+        }
+        let call = |object: &str, method: &str, args: &[&str]| {
+            Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.kde.KWin",
+                    object,
+                    method,
+                ])
+                .args(args)
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|reply| reply.status.success())
+        };
+        let unload = || {
+            call(
+                "/Scripting",
+                "org.kde.kwin.Scripting.unloadScript",
+                &[&format!("string:{name}")],
+            )
+        };
+        // One left by a run that stopped short would refuse the new one.
+        unload();
+        let ran = call(
+            "/Scripting",
+            "org.kde.kwin.Scripting.loadScript",
+            &[
+                &format!("string:{}", path.display()),
+                &format!("string:{name}"),
+            ],
+        )
+        .and_then(|reply| super::kwin_script_id(&reply.stdout))
+        .and_then(|id| {
+            call(
+                &format!("/Scripting/Script{id}"),
+                "org.kde.kwin.Script.run",
+                &[],
+            )
+        })
+        .is_some();
+        unload();
+        let _ = std::fs::remove_file(&path);
+        ran
     }
 
     pub(super) fn focus_on_hyprland(pid: u32) -> bool {
@@ -175,6 +275,31 @@ mod tests {
         assert!(is_set(Some("efb50993_1793595380_1146209823".into())));
         assert!(!is_set(Some("".into())));
         assert!(!is_set(None));
+    }
+
+    #[test]
+    fn kde_is_found_in_the_desktop_list() {
+        assert!(is_kde(Some("KDE".into())));
+        assert!(is_kde(Some("ubuntu:KDE".into())));
+        assert!(!is_kde(Some("GNOME".into())));
+        assert!(!is_kde(Some("KDEish".into())));
+        assert!(!is_kde(None));
+    }
+
+    #[test]
+    fn kwin_script_picks_this_process() {
+        let script = kwin_script(4242);
+        assert!(script.contains("w.pid === 4242 && w.normalWindow"));
+        assert!(script.contains("workspace.activeWindow = w"));
+    }
+
+    /// Replies captured from `dbus-send --print-reply` on KWin 6.8.
+    #[test]
+    fn kwin_script_id_reads_the_reply() {
+        let reply = b"method return time=1796261391.10 sender=:1.11 -> destination=:1.83666 serial=133187 reply_serial=2\n   int32 2\n";
+        assert_eq!(kwin_script_id(reply), Some(2));
+        assert_eq!(kwin_script_id(b"   int32 -1\n"), None);
+        assert_eq!(kwin_script_id(b""), None);
     }
 
     #[test]
